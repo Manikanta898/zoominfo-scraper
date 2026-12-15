@@ -1,18 +1,18 @@
 
 from flask import Flask, request, jsonify
 from playwright.sync_api import sync_playwright
-from urllib.parse import quote_plus, urlparse
+from urllib.parse import quote_plus, urlparse, parse_qs
 import re
 import os
 
 app = Flask(__name__)
 
 
-def extract_revenue(html_content):
-    if not html_content:
+def extract_revenue(html):
+    if not html:
         return ""
 
-    text = re.sub(r'<[^>]+>', ' ', html_content)
+    text = re.sub(r'<[^>]+>', ' ', html)
     text = re.sub(r'\s+', ' ', text)
 
     patterns = [
@@ -21,18 +21,18 @@ def extract_revenue(html_content):
     ]
 
     for pattern in patterns:
-        match = re.search(pattern, text, re.IGNORECASE)
+        match = re.search(pattern, text, re.I)
         if match:
             return match.group(1).strip()
 
     return ""
 
 
-def extract_company_website(html_content):
-    if not html_content:
+def extract_website(html):
+    if not html:
         return ""
 
-    text = re.sub(r'<[^>]+>', ' ', html_content)
+    text = re.sub(r'<[^>]+>', ' ', html)
 
     patterns = [
         r'(?:company\s+)?website\s*[:\-]?\s*\[?(https?://[^\s\)"]+)',
@@ -40,45 +40,59 @@ def extract_company_website(html_content):
     ]
 
     for pattern in patterns:
-        match = re.search(pattern, text, re.IGNORECASE)
+        match = re.search(pattern, text, re.I)
 
         if match:
-            domain = match.group(1)
-            domain = re.sub(r'[),.;]+$', '', domain)
+            value = match.group(1).rstrip("),.;")
+            hostname = urlparse(
+                value if value.startswith("http") else "https://" + value
+            ).hostname
 
-            parsed = urlparse(
-                domain if domain.startswith("http") else "https://" + domain
-            )
-
-            hostname = (parsed.hostname or "").lower()
-
-            if re.match(r'^[a-z0-9.-]+\.[a-z]{2,}$', hostname):
+            if hostname:
                 return "www." + hostname.removeprefix("www.")
 
     return ""
 
 
-@app.route('/', methods=['GET'])
+def normalize_result_url(url):
+    if not url:
+        return ""
+
+    if url.startswith("/url?"):
+        query = parse_qs(urlparse(url).query)
+        url = query.get("q", query.get("url", [""]))[0]
+
+    parsed = urlparse(url)
+
+    if parsed.hostname and (
+        parsed.hostname == "zoominfo.com"
+        or parsed.hostname.endswith(".zoominfo.com")
+    ):
+        if "/c/" in parsed.path:
+            return url
+
+    return ""
+
+
+@app.route("/")
 def home():
     return jsonify({
         "status": "Online",
         "service": "Company Revenue Lookup API",
-        "version": "2.0"
+        "version": "3.0"
     })
 
 
-@app.route('/scrape', methods=['GET'])
+@app.route("/scrape")
 def scrape():
 
-    domain = request.args.get('domain', '').strip().lower()
+    domain = request.args.get("domain", "").strip().lower()
 
     if not re.match(
         r'^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$',
         domain
     ):
-        return jsonify({
-            "error": "Invalid or missing domain"
-        }), 400
+        return jsonify({"error": "Invalid domain"}), 400
 
     try:
         with sync_playwright() as p:
@@ -86,19 +100,16 @@ def scrape():
             browser = p.chromium.launch(
                 headless=True,
                 args=[
-                    '--no-sandbox',
-                    '--disable-setuid-sandbox',
-                    '--disable-dev-shm-usage'
+                    "--no-sandbox",
+                    "--disable-setuid-sandbox",
+                    "--disable-dev-shm-usage"
                 ]
             )
 
             try:
-                context = browser.new_context(
-                    user_agent='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36',
-                    viewport={'width': 1920, 'height': 1080}
+                page = browser.new_page(
+                    viewport={"width": 1920, "height": 1080}
                 )
-
-                page = context.new_page()
 
                 query = quote_plus(
                     f"{domain} site:zoominfo.com/c/"
@@ -108,68 +119,71 @@ def scrape():
                     f"https://www.google.com/search?q={query}&num=10"
                 )
 
-                print("SEARCHING:", search_url)
+                print("SEARCHING:", search_url, flush=True)
 
-                page.goto(
+                response = page.goto(
                     search_url,
-                    wait_until='domcontentloaded',
+                    wait_until="domcontentloaded",
                     timeout=30000
                 )
 
                 page.wait_for_timeout(3000)
 
-                # DIAGNOSTIC INFORMATION
-                print("GOOGLE PAGE TITLE:", page.title())
+                title = page.title()
+                text = page.locator("body").inner_text()
 
-                page_text = page.locator('body').inner_text()
+                print("GOOGLE TITLE:", title, flush=True)
+                print("GOOGLE TEXT:", text[:3000], flush=True)
 
-                print("GOOGLE PAGE TEXT:", page_text[:3000])
-
-                urls = page.locator(
-                    'a[href*="zoominfo.com/c/"]'
-                ).evaluate_all(
-                    "(elements) => elements.map(e => e.href)"
-                )
-
-                unique_urls = []
-
-                for url in urls:
-                    if (
-                        'zoominfo.com/c/' in url
-                        and url not in unique_urls
-                    ):
-                        unique_urls.append(url)
-
-                print("ZOOMINFO URLS FOUND:", unique_urls)
-
-                if not unique_urls:
-
+                if any(term in text.lower() for term in [
+                    "unusual traffic",
+                    "our systems have detected",
+                    "captcha",
+                    "automated queries"
+                ]):
                     return jsonify({
                         "revenue": "",
                         "website": "",
-                        "status": "ZoomInfo profile not found"
+                        "status": "Google restricted automated search"
+                    })
+
+                hrefs = page.locator("a").evaluate_all(
+                    "(els) => els.map(a => a.getAttribute('href')).filter(Boolean)"
+                )
+
+                print("TOTAL LINKS:", len(hrefs), flush=True)
+
+                urls = []
+
+                for href in hrefs:
+                    result = normalize_result_url(href)
+
+                    if result and result not in urls:
+                        urls.append(result)
+
+                print("ZOOMINFO URLS:", urls, flush=True)
+
+                if not urls:
+                    return jsonify({
+                        "revenue": "",
+                        "website": "",
+                        "status": "No publicly accessible ZoomInfo result detected"
                     })
 
                 page.goto(
-                    unique_urls[0],
-                    wait_until='domcontentloaded',
+                    urls[0],
+                    wait_until="domcontentloaded",
                     timeout=30000
                 )
 
-                page_text = page.locator('body').inner_text(
-                    timeout=15000
-                )
+                profile_text = page.locator("body").inner_text()
 
-                if any(
-                    keyword in page_text.lower()
-                    for keyword in [
-                        'sign up',
-                        'create account',
-                        'free trial',
-                        'login'
-                    ]
-                ):
-
+                if any(term in profile_text.lower() for term in [
+                    "sign up",
+                    "create account",
+                    "free trial",
+                    "login"
+                ]):
                     return jsonify({
                         "revenue": "",
                         "website": "",
@@ -179,25 +193,19 @@ def scrape():
                 html = page.content()
 
                 revenue = extract_revenue(html)
-                company_website = extract_company_website(html)
-
-                if revenue:
-                    status = "Found"
-                else:
-                    status = "Revenue not found on ZoomInfo"
+                website = extract_website(html)
 
                 return jsonify({
                     "revenue": revenue,
-                    "website": company_website or "Not found",
-                    "status": status
+                    "website": website or "Not found",
+                    "status": "Found" if revenue else "Revenue not found on ZoomInfo"
                 })
 
             finally:
                 browser.close()
 
     except Exception as e:
-
-        app.logger.exception("Revenue lookup failed")
+        app.logger.exception("Scraping error")
 
         return jsonify({
             "revenue": "",
@@ -206,9 +214,8 @@ def scrape():
         }), 500
 
 
-if __name__ == '__main__':
-
+if __name__ == "__main__":
     app.run(
-        host='0.0.0.0',
-        port=int(os.environ.get('PORT', 10000))
+        host="0.0.0.0",
+        port=int(os.environ.get("PORT", 10000))
     )
