@@ -62,7 +62,8 @@ def extract_company_website(html_content):
 def home():
     return jsonify({
         "status": "Online",
-        "service": "Company Revenue Lookup API"
+        "service": "Company Revenue Lookup API",
+        "version": "2.0"
     })
 
 
@@ -107,11 +108,22 @@ def scrape():
                     f"https://www.google.com/search?q={query}&num=10"
                 )
 
+                print("SEARCHING:", search_url)
+
                 page.goto(
                     search_url,
                     wait_until='domcontentloaded',
                     timeout=30000
                 )
+
+                page.wait_for_timeout(3000)
+
+                # DIAGNOSTIC INFORMATION
+                print("GOOGLE PAGE TITLE:", page.title())
+
+                page_text = page.locator('body').inner_text()
+
+                print("GOOGLE PAGE TEXT:", page_text[:3000])
 
                 urls = page.locator(
                     'a[href*="zoominfo.com/c/"]'
@@ -128,7 +140,10 @@ def scrape():
                     ):
                         unique_urls.append(url)
 
+                print("ZOOMINFO URLS FOUND:", unique_urls)
+
                 if not unique_urls:
+
                     return jsonify({
                         "revenue": "",
                         "website": "",
@@ -154,6 +169,7 @@ def scrape():
                         'login'
                     ]
                 ):
+
                     return jsonify({
                         "revenue": "",
                         "website": "",
@@ -191,6 +207,7 @@ def scrape():
 
 
 if __name__ == '__main__':
+
     app.run(
         host='0.0.0.0',
         port=int(os.environ.get('PORT', 10000))
